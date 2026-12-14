@@ -1,0 +1,342 @@
+name: Enif Fork Release
+
+on:
+  push:
+    tags:
+      - 'enif-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. enif-b1)'
+        required: true
+        default: 'enif-b1'
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_COMMON: >-
+    -DCMAKE_BUILD_TYPE=Release
+    -DLLAMA_BUILD_TESTS=OFF
+    -DLLAMA_BUILD_EXAMPLES=OFF
+    -DLLAMA_BUILD_TOOLS=ON
+    -DLLAMA_OPENSSL=OFF
+    -DGGML_CCACHE=OFF
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  macos-arm64:
+    needs: [meta]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build Metal (arm64)
+        run: |
+          cmake -B build \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DGGML_CPU_KLEIDIAI=ON \
+            -DCMAKE_INSTALL_RPATH='@loader_path' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            ${{ env.CMAKE_COMMON }}
+          cmake --build build --config Release --target llama-server llama-bench -j $(sysctl -n hw.logicalcpu)
+      - name: Verify llama-server flags
+        run: |
+          ./build/bin/llama-server --version
+          ./build/bin/llama-server --help | grep -q -- '--moe-pin-mib'
+          ./build/bin/llama-server --help | grep -q -- '--moe-expert-stats'
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czf "llama-${{ needs.meta.outputs.tag }}-bin-macos-arm64.tar.gz" -C ./build/bin .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: llama-${{ needs.meta.outputs.tag }}-bin-macos-arm64.tar.gz
+
+  ubuntu-cpu-x64:
+    needs: [meta]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential cmake ninja-build
+      - name: Build CPU (x64)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            ${{ env.CMAKE_COMMON }}
+          cmake --build build --target llama-server llama-bench -j $(nproc)
+      - name: Verify llama-server flags
+        run: |
+          ./build/bin/llama-server --version
+          ./build/bin/llama-server --help | grep -q -- '--moe-pin-mib'
+          ./build/bin/llama-server --help | grep -q -- '--moe-expert-stats'
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czf "llama-${{ needs.meta.outputs.tag }}-bin-ubuntu-x64.tar.gz" -C ./build/bin .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-cpu-x64
+          path: llama-${{ needs.meta.outputs.tag }}-bin-ubuntu-x64.tar.gz
+
+  ubuntu-vulkan-x64:
+    needs: [meta]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential cmake ninja-build libvulkan-dev glslc
+      - name: Build Vulkan (x64)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_VULKAN=ON \
+            ${{ env.CMAKE_COMMON }}
+          cmake --build build --target llama-server llama-bench -j $(nproc)
+      - name: Verify llama-server flags
+        run: |
+          ./build/bin/llama-server --version
+          ./build/bin/llama-server --help | grep -q -- '--moe-pin-mib'
+          ./build/bin/llama-server --help | grep -q -- '--moe-expert-stats'
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czf "llama-${{ needs.meta.outputs.tag }}-bin-ubuntu-vulkan-x64.tar.gz" -C ./build/bin .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-vulkan-x64
+          path: llama-${{ needs.meta.outputs.tag }}-bin-ubuntu-vulkan-x64.tar.gz
+
+  ubuntu-cuda-x64:
+    needs: [meta]
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    steps:
+      - name: Install git and build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Build CUDA 12.8 (x64)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            ${{ env.CMAKE_COMMON }}
+          cmake --build build --target llama-server llama-bench -j $(nproc)
+      - name: Bundle CUDA runtime libs and verify
+        run: |
+          cp -L /usr/local/cuda/lib64/libcudart.so.12 ./build/bin/
+          cp -L /usr/local/cuda/lib64/libcublas.so.12 ./build/bin/
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 ./build/bin/
+          ./build/bin/llama-server --version
+          ./build/bin/llama-server --help | grep -q -- '--moe-pin-mib'
+          ./build/bin/llama-server --help | grep -q -- '--moe-expert-stats'
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czf "llama-${{ needs.meta.outputs.tag }}-bin-ubuntu-cuda-12.8-x64.tar.gz" -C ./build/bin .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-cuda-x64
+          path: llama-${{ needs.meta.outputs.tag }}-bin-ubuntu-cuda-12.8-x64.tar.gz
+
+  windows-cpu-x64:
+    needs: [meta]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Ninja
+        run: choco install ninja -y
+      - name: Build CPU (x64)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
+            ${{ env.CMAKE_COMMON }}
+          cmake --build build --config Release --target llama-server llama-bench -j %NUMBER_OF_PROCESSORS%
+      - name: Verify llama-server flags
+        shell: pwsh
+        run: |
+          .\build\bin\Release\llama-server.exe --version
+          $help = .\build\bin\Release\llama-server.exe --help | Out-String
+          if ($help -notmatch '--moe-pin-mib' -or $help -notmatch '--moe-expert-stats') { throw 'missing moe-pin flags' }
+      - name: Pack
+        shell: pwsh
+        run: |
+          Copy-Item LICENSE .\build\bin\Release\
+          7z a -tzip "llama-${{ needs.meta.outputs.tag }}-bin-win-cpu-x64.zip" .\build\bin\Release\*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cpu-x64
+          path: llama-${{ needs.meta.outputs.tag }}-bin-win-cpu-x64.zip
+
+  windows-vulkan-x64:
+    needs: [meta]
+    runs-on: windows-2022
+    env:
+      VULKAN_VERSION: 1.4.357.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Ninja & Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install ninja -y
+          curl.exe -sSL -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+      - name: Build ggml-vulkan (x64)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_VULKAN=ON ^
+            ${{ env.CMAKE_COMMON }}
+          cmake --build build --config Release --target ggml-vulkan -j %NUMBER_OF_PROCESSORS%
+      - name: Pack Vulkan backend DLL
+        shell: pwsh
+        run: 7z a -tzip win-vulkan-backend.zip .\build\bin\Release\ggml-vulkan.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-vulkan-backend
+          path: win-vulkan-backend.zip
+
+  windows-cuda-x64:
+    needs: [meta]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install CUDA 12.4 Toolkit
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+      - name: Install Ninja
+        run: choco install ninja -y
+      - name: Build ggml-cuda (x64)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_CUDA=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            ${{ env.CMAKE_COMMON }}
+          set /A JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release --target ggml-cuda -j %JOBS%
+      - name: Pack CUDA backend + runtime DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path stage -Force | Out-Null
+          Copy-Item .\build\bin\Release\ggml-cuda.dll stage\ -Force
+          foreach ($dir in @("$env:CUDA_PATH\bin", "$env:CUDA_PATH\lib", "$env:CUDA_PATH\bin\x64")) {
+            if (Test-Path $dir) {
+              Get-ChildItem $dir -Include cudart64_*.dll,cublas64_*.dll,cublasLt64_*.dll -File -ErrorAction SilentlyContinue |
+                ForEach-Object { Copy-Item $_.FullName stage\ -Force }
+            }
+          }
+          7z a -tzip win-cuda-backend.zip stage\*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cuda-backend
+          path: win-cuda-backend.zip
+
+  publish:
+    needs:
+      - meta
+      - macos-arm64
+      - ubuntu-cpu-x64
+      - ubuntu-vulkan-x64
+      - ubuntu-cuda-x64
+      - windows-cpu-x64
+      - windows-vulkan-x64
+      - windows-cuda-x64
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Assemble Windows GPU zips & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          cd release-assets
+          mkdir -p win-vk win-cu
+          unzip -q "llama-${TAG}-bin-win-cpu-x64.zip" -d win-vk
+          unzip -q -o win-vulkan-backend.zip -d win-vk
+          (cd win-vk && zip -qr "../llama-${TAG}-bin-win-vulkan-x64.zip" .)
+
+          unzip -q "llama-${TAG}-bin-win-cpu-x64.zip" -d win-cu
+          unzip -q -o win-cuda-backend.zip -d win-cu
+          (cd win-cu && zip -qr "../llama-${TAG}-bin-win-cuda-12.4-x64.zip" .)
+
+          rm -rf win-vk win-cu win-vulkan-backend.zip win-cuda-backend.zip
+          sha256sum llama-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "$TAG" llama-* SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --title "llama.cpp Enif Fork (${TAG})" \
+            --notes "Prebuilt llama-server & llama-bench binaries for [Enif](https://github.com/rennerdo30/enif) from the \`enif\` branch (includes PR #33473 MoE cache scratch borrowing, per-layer \`--moe-expert-stats\` profiling, and \`--moe-pin\` / \`--moe-pin-mib\` / \`--moe-pin-warmup\` hot-expert VRAM pinning)." \
+            || gh release upload "$TAG" llama-* SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
