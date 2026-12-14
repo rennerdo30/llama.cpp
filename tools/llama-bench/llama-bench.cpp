@@ -367,6 +367,12 @@ struct cmd_params {
     std::vector<bool>                repack;
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
+    std::vector<int>                 moe_cache_mib;
+    std::vector<float>               moe_cache_cpu_share;
+    std::vector<int>                 moe_pin_mib;
+    std::string                      moe_pin_path;
+    uint32_t                         moe_pin_warmup;
+    std::string                      moe_expert_stats_path;
     ggml_numa_strategy               numa;
     int                              reps;
     ggml_sched_priority              prio;
@@ -413,6 +419,12 @@ static const cmd_params cmd_params_defaults = {
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
+    /* moe_cache_mib        */ { 0 },
+    /* moe_cache_cpu_share  */ { 0.0f },
+    /* moe_pin_mib          */ { 0 },
+    /* moe_pin_path         */ "",
+    /* moe_pin_warmup       */ 256,
+    /* moe_expert_stats_path*/ "",
     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
     /* reps                 */ 5,
     /* prio                 */ GGML_SCHED_PRIO_NORMAL,
@@ -472,6 +484,12 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
     printf("  -ngl, --n-gpu-layers <n>                          (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
     printf("  -ncmoe, --n-cpu-moe <n>                           (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
+    printf("  --moe-cache-mib <n>                               (default: %s)\n", join(cmd_params_defaults.moe_cache_mib, ",").c_str());
+    printf("  --moe-cache-cpu-share <f>                         (default: %.2f)\n", (double) cmd_params_defaults.moe_cache_cpu_share[0]);
+    printf("  --moe-pin-mib <n>                                 (default: %s)\n", join(cmd_params_defaults.moe_pin_mib, ",").c_str());
+    printf("  --moe-pin <fname>                                 (default: none)\n");
+    printf("  --moe-pin-warmup <n>                              (default: %u)\n", cmd_params_defaults.moe_pin_warmup);
+    printf("  --moe-expert-stats <fname>                        (default: none)\n");
     printf("  -sm, --split-mode <none|layer|row|tensor>         (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
     printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
     printf("  -nkvo, --no-kv-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
@@ -706,6 +724,50 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = parse_int_range(argv[i]);
                 params.n_cpu_moe.insert(params.n_cpu_moe.end(), p.begin(), p.end());
+            } else if (arg == "--moe-cache-mib") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = parse_int_range(argv[i]);
+                params.moe_cache_mib.insert(params.moe_cache_mib.end(), p.begin(), p.end());
+            } else if (arg == "--moe-cache-cpu-share") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<float>(argv[i], ',');
+                params.moe_cache_cpu_share.insert(params.moe_cache_cpu_share.end(), p.begin(), p.end());
+            } else if (arg == "--moe-pin-mib") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = parse_int_range(argv[i]);
+                params.moe_pin_mib.insert(params.moe_pin_mib.end(), p.begin(), p.end());
+            } else if (arg == "--moe-pin") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.moe_pin_path = argv[i];
+            } else if (arg == "--moe-pin-warmup") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                int w = std::stoi(argv[i]);
+                if (w < 1) {
+                    invalid_param = true;
+                    break;
+                }
+                params.moe_pin_warmup = (uint32_t) w;
+            } else if (arg == "--moe-expert-stats") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.moe_expert_stats_path = argv[i];
             } else if (llama_supports_rpc() && (arg == "-rpc" || arg == "--rpc")) {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1118,6 +1180,15 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.n_cpu_moe.empty()) {
         params.n_cpu_moe = cmd_params_defaults.n_cpu_moe;
     }
+    if (params.moe_cache_mib.empty()) {
+        params.moe_cache_mib = cmd_params_defaults.moe_cache_mib;
+    }
+    if (params.moe_cache_cpu_share.empty()) {
+        params.moe_cache_cpu_share = cmd_params_defaults.moe_cache_cpu_share;
+    }
+    if (params.moe_pin_mib.empty()) {
+        params.moe_pin_mib = cmd_params_defaults.moe_pin_mib;
+    }
     if (params.split_mode.empty()) {
         params.split_mode = cmd_params_defaults.split_mode;
     }
@@ -1209,6 +1280,12 @@ struct cmd_params_instance {
     bool               repack;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
+    int                moe_cache_mib;
+    float              moe_cache_cpu_share;
+    int                moe_pin_mib;
+    std::string        moe_pin_path;
+    uint32_t           moe_pin_warmup;
+    std::string        moe_expert_stats_path;
 
     llama_model_params to_llama_mparams() const {
         llama_model_params mparams = llama_model_default_params();
@@ -1286,6 +1363,12 @@ struct cmd_params_instance {
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
+        cparams.moe_cache_size        = (size_t) std::max(0, moe_cache_mib)*1024*1024;
+        cparams.moe_cache_cpu_share   = moe_cache_cpu_share;
+        cparams.moe_pin_size          = (size_t) std::max(0, moe_pin_mib)*1024*1024;
+        cparams.moe_pin_path          = moe_pin_path.empty() ? nullptr : moe_pin_path.c_str();
+        cparams.moe_pin_warmup        = moe_pin_warmup;
+        cparams.moe_expert_stats_path = moe_expert_stats_path.empty() ? nullptr : moe_expert_stats_path.c_str();
 
         return cparams;
     }
@@ -1322,7 +1405,10 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & cm : params.cpu_mask)
     for (const auto & cs : params.cpu_strict)
     for (const auto & nd : params.n_depth)
-    for (const auto & pl : params.poll) {
+    for (const auto & pl : params.poll)
+    for (const auto & mcm : params.moe_cache_mib)
+    for (const auto & mcs : params.moe_cache_cpu_share)
+    for (const auto & mpm : params.moe_pin_mib) {
         for (const auto & n_prompt : params.n_prompt) {
             if (n_prompt == 0) {
                 continue;
@@ -1357,6 +1443,12 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ mcm,
+                /* .moe_cache_cpu_share   = */ mcs,
+                /* .moe_pin_mib           = */ mpm,
+                /* .moe_pin_path          = */ params.moe_pin_path,
+                /* .moe_pin_warmup        = */ params.moe_pin_warmup,
+                /* .moe_expert_stats_path = */ params.moe_expert_stats_path,
             };
             instances.push_back(instance);
         }
@@ -1395,6 +1487,12 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ mcm,
+                /* .moe_cache_cpu_share   = */ mcs,
+                /* .moe_pin_mib           = */ mpm,
+                /* .moe_pin_path          = */ params.moe_pin_path,
+                /* .moe_pin_warmup        = */ params.moe_pin_warmup,
+                /* .moe_expert_stats_path = */ params.moe_expert_stats_path,
             };
             instances.push_back(instance);
         }
@@ -1433,6 +1531,12 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ mcm,
+                /* .moe_cache_cpu_share   = */ mcs,
+                /* .moe_pin_mib           = */ mpm,
+                /* .moe_pin_path          = */ params.moe_pin_path,
+                /* .moe_pin_warmup        = */ params.moe_pin_warmup,
+                /* .moe_expert_stats_path = */ params.moe_expert_stats_path,
             };
             instances.push_back(instance);
         }
@@ -1476,6 +1580,9 @@ struct test {
     bool                     repack;
     size_t                   fit_target;
     uint32_t                 fit_min_ctx;
+    int                      moe_cache_mib;
+    float                    moe_cache_cpu_share;
+    int                      moe_pin_mib;
     int                      n_prompt;
     int                      n_gen;
     int                      n_depth;
@@ -1517,6 +1624,9 @@ struct test {
         repack         = inst.repack;
         fit_target     = inst.fit_target;
         fit_min_ctx    = inst.fit_min_ctx;
+        moe_cache_mib  = inst.moe_cache_mib;
+        moe_cache_cpu_share = inst.moe_cache_cpu_share;
+        moe_pin_mib    = inst.moe_pin_mib;
         n_prompt       = inst.n_prompt;
         n_gen          = inst.n_gen;
         n_depth        = inst.n_depth;
@@ -1576,6 +1686,7 @@ struct test {
             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
             "embeddings",
             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
+            "moe_cache_mib",  "moe_cache_cpu_share", "moe_pin_mib",
             "n_prompt",       "n_gen",          "n_depth",
             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
         };
@@ -1589,14 +1700,15 @@ struct test {
             field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
             field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
             field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
-            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
+            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn" ||
+            field == "moe_cache_mib" || field == "moe_pin_mib") {
             return INT;
         }
         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
             field == "embeddings" || field == "no_host" || field == "repack") {
             return BOOL;
         }
-        if (field == "avg_ts" || field == "stddev_ts") {
+        if (field == "avg_ts" || field == "stddev_ts" || field == "moe_cache_cpu_share") {
             return FLOAT;
         }
         if (field == "load_mode" || field == "lazy_mode") {
@@ -1676,6 +1788,9 @@ struct test {
                                             std::to_string(repack),
                                             std::to_string(fit_target),
                                             std::to_string(fit_min_ctx),
+                                            std::to_string(moe_cache_mib),
+                                            string_format("%.2f", moe_cache_cpu_share),
+                                            std::to_string(moe_pin_mib),
                                             std::to_string(n_prompt),
                                             std::to_string(n_gen),
                                             std::to_string(n_depth),
@@ -2011,6 +2126,15 @@ struct markdown_printer : public printer {
         }
         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
             fields.emplace_back("fit_min_ctx");
+        }
+        if (params.moe_cache_mib.size() > 1 || params.moe_cache_mib != cmd_params_defaults.moe_cache_mib) {
+            fields.emplace_back("moe_cache_mib");
+        }
+        if (params.moe_cache_cpu_share.size() > 1 || params.moe_cache_cpu_share != cmd_params_defaults.moe_cache_cpu_share) {
+            fields.emplace_back("moe_cache_cpu_share");
+        }
+        if (params.moe_pin_mib.size() > 1 || params.moe_pin_mib != cmd_params_defaults.moe_pin_mib) {
+            fields.emplace_back("moe_pin_mib");
         }
         fields.emplace_back("test");
         fields.emplace_back("t/s");
