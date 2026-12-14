@@ -131,7 +131,7 @@ static bool cache_state_supported(
 
 static __device__ void cache_move(const cache_state & st, const int32_t s, const int c) {
     const int from = st.list_of[s];
-    if (from == c && s == st.tail[from]) {
+    if (from < 0 || (from == c && s == st.tail[from])) {
         return;
     }
     if (st.prev[s] >= 0) {

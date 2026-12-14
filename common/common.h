@@ -622,8 +622,12 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-    float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    size_t      moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    float       moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    size_t      moe_pin_size        = 0;     // GPU VRAM budget in bytes for permanently pinned hot MoE experts
+    std::string moe_pin_path;                // path to expert stats file for hot-expert pinning (empty = online warmup when moe_pin_size > 0)
+    uint32_t    moe_pin_warmup      = 256;   // tokens to observe before freezing online-pinned experts
+    std::string moe_expert_stats_path;       // path to write per-layer expert selection counts
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

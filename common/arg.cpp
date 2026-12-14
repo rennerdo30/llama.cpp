@@ -2782,6 +2782,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-expert-stats"}, "FNAME",
+        "record per-layer MoE expert selection counts to file (flushed periodically and on exit)",
+        [](common_params & params, const std::string & value) {
+            params.moe_expert_stats_path = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_EXPERT_STATS"));
+    add_opt(common_arg(
+        {"--moe-pin"}, "FNAME",
+        "load per-layer MoE expert stats file and permanently pin the hottest offloaded experts in VRAM",
+        [](common_params & params, const std::string & value) {
+            params.moe_pin_path = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_PIN"));
+    add_opt(common_arg(
+        {"--moe-pin-mib"}, "N",
+        "GPU VRAM budget in MiB for permanently pinned hot MoE experts (added to --moe-cache-mib; default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_pin_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_PIN_MIB"));
+    add_opt(common_arg(
+        {"--moe-pin-warmup"}, "N",
+        string_format("tokens to observe before freezing online-learned pinned experts when --moe-pin-mib is set without --moe-pin (default: %u)", params.moe_pin_warmup),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_pin_warmup = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_MOE_PIN_WARMUP"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

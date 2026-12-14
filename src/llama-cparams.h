@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -58,8 +59,12 @@ struct llama_cparams {
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
-    size_t moe_cache_size;
-    float  moe_cache_cpu_share;
+    size_t      moe_cache_size;
+    float       moe_cache_cpu_share;
+    size_t      moe_pin_size;
+    std::string moe_pin_path;
+    uint32_t    moe_pin_warmup;
+    std::string moe_expert_stats_path;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

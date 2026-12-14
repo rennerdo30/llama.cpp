@@ -406,8 +406,12 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
-        size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
-        float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        size_t       moe_cache_size;        // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        float        moe_cache_cpu_share;   // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        size_t       moe_pin_size;          // device memory in bytes for permanently pinned hot MoE experts, 0 = disabled
+        const char * moe_pin_path;          // path to expert stats file for hot-expert pinning, NULL = online warmup when moe_pin_size > 0
+        uint32_t     moe_pin_warmup;        // tokens to observe before freezing online-pinned experts (default: 256)
+        const char * moe_expert_stats_path; // path to save per-layer expert selection counts, NULL = disabled
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

@@ -394,8 +394,12 @@ llama_context::llama_context(
         cparams.kv_unified = true;
     }
 
-    cparams.moe_cache_size      = params.moe_cache_size;
-    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_size        = params.moe_cache_size;
+    cparams.moe_cache_cpu_share   = params.moe_cache_cpu_share;
+    cparams.moe_pin_size          = params.moe_pin_size;
+    cparams.moe_pin_path          = params.moe_pin_path ? params.moe_pin_path : "";
+    cparams.moe_pin_warmup        = params.moe_pin_warmup;
+    cparams.moe_expert_stats_path = params.moe_expert_stats_path ? params.moe_expert_stats_path : "";
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -608,7 +612,7 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 && cparams.moe_pin_size == 0; // not supported by the MoE cache
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -636,8 +640,27 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        if (!cparams.moe_expert_stats_path.empty() && !model.no_alloc()) {
+            if (model.hparams.n_expert > 0) {
+                moe_expert_stats = std::make_unique<llama_moe_expert_stats>(
+                    cparams.moe_expert_stats_path, (int32_t) model.layers.size(), (int32_t) model.hparams.n_expert);
+                LLAMA_LOG_INFO("%s: recording MoE expert selection stats to %s\n", __func__, cparams.moe_expert_stats_path.c_str());
+            } else {
+                LLAMA_LOG_WARN("%s: --moe-expert-stats ignored for non-MoE model\n", __func__);
+            }
+        }
+
+        if (cparams.moe_cache_size > 0 || cparams.moe_pin_size > 0) {
+            llama_moe_cache_params mc_params;
+            mc_params.cache_size   = cparams.moe_cache_size;
+            mc_params.cpu_share    = cparams.moe_cache_cpu_share;
+            mc_params.pin_size     = cparams.moe_pin_size;
+            mc_params.pin_path     = cparams.moe_pin_path;
+            mc_params.pin_warmup   = cparams.moe_pin_warmup;
+            mc_params.stats_active = moe_expert_stats != nullptr;
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, mc_params);
+        } else if (!cparams.moe_pin_path.empty() && !model.no_alloc()) {
+            LLAMA_LOG_WARN("%s: --moe-pin requires --moe-pin-mib or --moe-cache-mib to set a VRAM budget, pinning is disabled\n", __func__);
         }
 
         sched_reserve();
@@ -666,6 +689,7 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+    moe_expert_stats.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -1949,7 +1973,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (moe_expert_stats) {
+            ggml_backend_sched_set_eval_callback(sched.get(), sched_eval_cb_stats, this);
+        } else {
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        }
 
         //const auto t_start_us = ggml_time_us();
 
@@ -3055,7 +3083,7 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
-    if (cparams.moe_cache_size > 0) {
+    if (cparams.moe_cache_size > 0 || cparams.moe_pin_size > 0) {
         res += 32u*model.hparams.n_layer_all;
     }
 
@@ -3344,12 +3372,23 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_synchronize(backend);
 
         st.used.assign(n_expert, false);
+        std::vector<int32_t> flat_ids;
+        const bool need_observe = lctx->moe_cache != nullptr;
+        if (need_observe) {
+            flat_ids.reserve((size_t) (ids->ne[0]*ids->ne[1]));
+        }
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
+                if (need_observe) {
+                    flat_ids.push_back(id);
+                }
             }
+        }
+        if (need_observe && !flat_ids.empty()) {
+            lctx->moe_cache->observe_large_batch(src, flat_ids.data(), flat_ids.size(), ids->ne[1]);
         }
 
         st.ids = ids;
@@ -3396,6 +3435,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         lctx->moe_cache->flush_uploads(backend);
     }
 
+    return true;
+}
+
+bool llama_context::sched_eval_cb_stats(ggml_tensor * t, bool ask, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    const bool is_topk = t != nullptr && strncmp(t->name, "ffn_moe_topk-", 13) == 0;
+    if (ask) {
+        const bool user_need = lctx->cparams.cb_eval ? lctx->cparams.cb_eval(t, true, lctx->cparams.cb_eval_user_data) : false;
+        return is_topk || user_need;
+    }
+    if (is_topk && lctx->moe_expert_stats) {
+        lctx->moe_expert_stats->record_tensor(t);
+    }
+    if (lctx->cparams.cb_eval && lctx->cparams.cb_eval(t, true, lctx->cparams.cb_eval_user_data)) {
+        return lctx->cparams.cb_eval(t, false, lctx->cparams.cb_eval_user_data);
+    }
     return true;
 }
 
@@ -4602,6 +4657,10 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_pin_size                =*/ 0,
+        /*.moe_pin_path                =*/ nullptr,
+        /*.moe_pin_warmup              =*/ 256,
+        /*.moe_expert_stats_path       =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

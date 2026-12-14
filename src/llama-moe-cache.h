@@ -2,8 +2,11 @@
 
 #include "ggml-backend.h"
 
+#include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -42,6 +45,43 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
+struct llama_moe_cache_params {
+    size_t      cache_size   = 0;
+    float       cpu_share    = 0.0f;
+    size_t      pin_size     = 0;
+    std::string pin_path;
+    uint32_t    pin_warmup   = 256;
+    bool        stats_active = false;
+};
+
+// records per-layer expert selection counts and saves/loads stats files
+class llama_moe_expert_stats {
+public:
+    llama_moe_expert_stats(std::string path, int32_t n_layer, int32_t n_expert);
+    ~llama_moe_expert_stats();
+
+    void record_tensor(const ggml_tensor * t);
+    void record(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens);
+    bool save() const;
+
+    static bool load(const std::string & path, int32_t n_layer, int32_t n_expert,
+            std::vector<uint64_t> & counts, uint64_t & total_tokens);
+
+private:
+    void maybe_flush();
+
+    std::string path;
+    int32_t n_layer  = 0;
+    int32_t n_expert = 0;
+    std::vector<uint64_t> counts;
+    std::vector<uint64_t> layer_tokens;
+    uint64_t last_flush_tokens = 0;
+    std::chrono::steady_clock::time_point last_flush_time;
+    std::vector<uint8_t> tmp_buf;
+};
+
+using llama_moe_expert_stats_ptr = std::unique_ptr<llama_moe_expert_stats>;
+
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 // for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
@@ -50,7 +90,7 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, const llama_moe_cache_params & params);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
@@ -87,6 +127,9 @@ public:
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
+
+    // observe selected experts during large batches (prefill) for online pin warmup
+    void observe_large_batch(const ggml_tensor * w, const int32_t * ids, size_t n_ids, int64_t n_tokens);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
